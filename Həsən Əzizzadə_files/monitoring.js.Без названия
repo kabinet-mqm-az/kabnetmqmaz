@@ -1,0 +1,226 @@
+(function () {
+  const FETCH_SAMPLE_RATE = 0.1;
+  const SLOW_FETCH_MS = 1000;
+  const MESSAGE_LIMIT = 500;
+  const ID_SEGMENT_MAX_LENGTH = 32;
+  const TRACE_HEADER = "traceparent";
+  const TEXT_KEYS = ["value", "message"];
+  const GENERATED_ID_CONTEXT_KEYS = ["id", "navigation_entry_id"];
+  const NOT_CHECKED_PAYLOAD_KEYS = ["trace", "timestamp"];
+  const NOT_CHECKED_META_KEYS = ["session", "sdk", "browser"];
+  const KEY_ROUTES = ["result", "exam", "certificate", "permission-ticket"];
+  const URL_IN_TEXT =
+    /((?:https?|wss?):\/\/[^\s"'<>)]+)|(^|[^\w/:.])(\/[\w.~%-]+(?:\/[\w.~%-]+)*(?:\?[^\s"'<>)]*)?)/g;
+  const SENSITIVE_TEXT = /\+994|\d{9,}|\d{2}[\s-]\d{3}[\s-]\d{2}[\s-]\d{2}|[^\s@"/]+@[^\s@"/]+\.[a-z]{2,}/i;
+
+  function safely(action) {
+    try {
+      return action();
+    } catch {
+      return undefined;
+    }
+  }
+
+  function resolveCollectUrl(value, isProduction) {
+    if (!isProduction || !value) return null;
+    return safely(() => new URL(value).protocol) === "https:" ? value : null;
+  }
+
+  /** The share of browser sessions that send data: a number above 0 and up to 1, else the fallback. */
+  function resolveSampleRate(value, fallback) {
+    const rate = Number(value);
+    return rate > 0 && rate <= 1 ? rate : fallback;
+  }
+
+  function maskPath(pathname) {
+    const segments = pathname.split("/");
+    const isKeyRoute = KEY_ROUTES.includes(segments[1]);
+    const isIdSegment = (segment, index) =>
+      (isKeyRoute && index > 1) || /[\d.%]/.test(segment) || segment.length > ID_SEGMENT_MAX_LENGTH;
+    return segments.map((segment, index) => (isIdSegment(segment, index) ? ":id" : segment)).join("/");
+  }
+
+  function maskUrl(rawUrl, base) {
+    const masked = safely(() => {
+      const { origin, pathname } = new URL(rawUrl, base);
+      return origin + maskPath(pathname);
+    });
+    return masked ?? ":invalid-url";
+  }
+
+  function maskText(text, base) {
+    return text
+      .replace(URL_IN_TEXT, (_match, absolute, prefix, relative) =>
+        absolute ? maskUrl(absolute, base) : prefix + maskUrl(relative, base),
+      )
+      .slice(0, MESSAGE_LIMIT);
+  }
+
+  function omitKeys(source, keys) {
+    return Object.fromEntries(Object.entries(source ?? {}).filter(([key]) => !keys.includes(key)));
+  }
+
+  function mapStrings(source, transform) {
+    if (!source || typeof source !== "object") return source;
+    return Object.fromEntries(
+      Object.entries(source).map(([key, value]) => [key, typeof value === "string" ? transform(value) : value]),
+    );
+  }
+
+  function hasSensitiveText(item) {
+    const checked = {
+      ...item,
+      payload: omitKeys(item.payload, NOT_CHECKED_PAYLOAD_KEYS),
+      meta: omitKeys(item.meta, NOT_CHECKED_META_KEYS),
+    };
+    const text = JSON.stringify(checked, (_key, value) => (typeof value === "number" ? undefined : value));
+    return SENSITIVE_TEXT.test(text);
+  }
+
+  function sanitizeItem(item, pageUrl) {
+    const mask = (text) => maskText(text, pageUrl);
+    const payload = { ...item.payload };
+    for (const key of TEXT_KEYS) {
+      if (typeof payload[key] === "string") payload[key] = mask(payload[key]);
+    }
+    if (payload.context) {
+      const context =
+        item.type === "measurement" ? omitKeys(payload.context, GENERATED_ID_CONTEXT_KEYS) : payload.context;
+      payload.context = mapStrings(context, mask);
+    }
+    const frames = payload.stacktrace?.frames;
+    if (frames) {
+      payload.stacktrace = {
+        ...payload.stacktrace,
+        frames: frames.map((frame) =>
+          frame.filename ? { ...frame, filename: maskUrl(frame.filename, pageUrl) } : frame,
+        ),
+      };
+    }
+    const page = item.meta?.page;
+    const meta = page?.url ? { ...item.meta, page: { ...page, url: maskUrl(page.url, pageUrl) } } : item.meta;
+    const sanitized = { ...item, payload, meta };
+    return hasSensitiveText(sanitized) ? null : sanitized;
+  }
+
+  function shouldReportFetch(status, durationMs, random) {
+    return status === 0 || status >= 400 || durationMs > SLOW_FETCH_MS || random < FETCH_SAMPLE_RATE;
+  }
+
+  function isSameOrigin(rawUrl, pageUrl) {
+    const origin = safely(() => new URL(rawUrl, pageUrl).origin);
+    return Boolean(origin) && origin === new URL(pageUrl).origin;
+  }
+
+  function createTraceContext() {
+    const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    const traceId = hex(bytes.subarray(0, 16));
+    const spanId = hex(bytes.subarray(16));
+    return { traceId, spanId, header: `00-${traceId}-${spanId}-01` };
+  }
+
+  function withTraceHeader(input, init, header) {
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    headers.set(TRACE_HEADER, header);
+    return { ...init, headers };
+  }
+
+  function installFetchTracing(onFetch) {
+    const nativeFetch = globalThis.fetch;
+
+    globalThis.fetch = function (...args) {
+      const [input, init] = args;
+      const prepared = safely(() => {
+        const rawUrl = input instanceof Request ? input.url : String(input);
+        const pageUrl = globalThis.location.href;
+        if (!isSameOrigin(rawUrl, pageUrl)) return undefined;
+        const trace = createTraceContext();
+        const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+        return {
+          url: maskUrl(rawUrl, pageUrl),
+          method,
+          trace,
+          sentArgs: [input, withTraceHeader(input, init, trace.header)],
+        };
+      });
+
+      const startedAt = performance.now();
+      const result = nativeFetch.apply(globalThis, prepared?.sentArgs ?? args);
+      if (!prepared) return result;
+
+      const report = (status) =>
+        safely(() => {
+          const durationMs = performance.now() - startedAt;
+          if (!shouldReportFetch(status, durationMs, Math.random())) return;
+          onFetch({ url: prepared.url, method: prepared.method, status, durationMs, trace: prepared.trace });
+        });
+      return result.then(
+        (response) => {
+          report(response.status);
+          return response;
+        },
+        (error) => {
+          if (error?.name !== "AbortError") report(0);
+          throw error;
+        },
+      );
+    };
+  }
+
+  function readConfig() {
+    const element = document.getElementById("monitoring-config");
+    return element ? safely(() => JSON.parse(element.textContent)) : undefined;
+  }
+
+  function startFaro(sdk, config) {
+    const faro = sdk.initializeFaro({
+      url: config.url,
+      app: { name: "kabinet", version: config.version, environment: "production" },
+      instrumentations: [
+        new sdk.ErrorsInstrumentation(),
+        new sdk.WebVitalsInstrumentation(),
+        new sdk.SessionInstrumentation(),
+      ],
+      sessionTracking: { samplingRate: config.sampleRate },
+      preventGlobalExposure: true,
+      beforeSend: (item) => safely(() => sanitizeItem(item, location.href)) ?? null,
+    });
+
+    installFetchTracing(({ url, method, status, durationMs, trace }) =>
+      faro.api.pushEvent(
+        "fetch",
+        { url, method, status: String(status), duration_ms: String(Math.round(durationMs)) },
+        undefined,
+        { spanContext: trace },
+      ),
+    );
+  }
+
+  function startMonitoring() {
+    const config = readConfig();
+    const sdk = globalThis.GrafanaFaroWebSdk;
+    if (!config || !sdk) return;
+    safely(() => startFaro(sdk, config));
+  }
+
+  if (typeof module !== "undefined") {
+    module.exports = {
+      FETCH_SAMPLE_RATE,
+      SLOW_FETCH_MS,
+      resolveCollectUrl,
+      resolveSampleRate,
+      maskPath,
+      maskUrl,
+      maskText,
+      hasSensitiveText,
+      sanitizeItem,
+      shouldReportFetch,
+      isSameOrigin,
+      withTraceHeader,
+      installFetchTracing,
+    };
+  } else {
+    startMonitoring();
+  }
+})();
